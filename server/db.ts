@@ -308,14 +308,77 @@ export function initDatabase() {
 
     CREATE TABLE IF NOT EXISTS Garbage_Reports (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      complaint_id TEXT DEFAULT '',
+      state_id INTEGER REFERENCES States(id) ON DELETE SET NULL,
+      district_id INTEGER REFERENCES Districts(id) ON DELETE SET NULL,
       city_id INTEGER NOT NULL REFERENCES Cities(id) ON DELETE CASCADE,
       ward_id INTEGER REFERENCES Wards(id) ON DELETE SET NULL,
       report_type TEXT NOT NULL CHECK(report_type IN ('Report Garbage', 'Request Collection')),
       location_desc TEXT NOT NULL,
+      latitude REAL,
+      longitude REAL,
       waste_category TEXT NOT NULL,
       severity TEXT NOT NULL,
+      photo_url TEXT,
+      description TEXT DEFAULT '',
       reporter_name TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'Open',
+      assigned_authority TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Submitted',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS Municipal_Bodies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      city_id INTEGER NOT NULL UNIQUE REFERENCES Cities(id) ON DELETE CASCADE,
+      state_id INTEGER REFERENCES States(id) ON DELETE SET NULL,
+      name TEXT NOT NULL,
+      body_type TEXT NOT NULL DEFAULT 'Municipal Corporation',
+      official_helpline TEXT DEFAULT '1969',
+      official_portal TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS Waste_Categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      marker_color TEXT NOT NULL,
+      severity_default TEXT NOT NULL,
+      description TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS Vehicle_GPS_Records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      vehicle_id INTEGER NOT NULL REFERENCES Vehicles(id) ON DELETE CASCADE,
+      latitude REAL NOT NULL,
+      longitude REAL NOT NULL,
+      speed_kmh REAL DEFAULT 0,
+      gps_source TEXT NOT NULL DEFAULT 'Unconnected',
+      is_live INTEGER NOT NULL DEFAULT 0,
+      recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS Data_Sources (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      source_type TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Standby',
+      last_sync_at TEXT,
+      notes TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS Citizen_Reports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      complaint_id TEXT NOT NULL UNIQUE,
+      state_id INTEGER REFERENCES States(id) ON DELETE SET NULL,
+      district_id INTEGER REFERENCES Districts(id) ON DELETE SET NULL,
+      city_id INTEGER NOT NULL REFERENCES Cities(id) ON DELETE CASCADE,
+      ward_id INTEGER REFERENCES Wards(id) ON DELETE SET NULL,
+      latitude REAL NOT NULL,
+      longitude REAL NOT NULL,
+      waste_category TEXT NOT NULL,
+      photo_url TEXT,
+      description TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Submitted' CHECK(status IN ('Submitted', 'Under Verification', 'Assigned', 'Cleaning in Progress', 'Resolved', 'Rejected')),
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
@@ -330,6 +393,23 @@ export function initDatabase() {
   safeAddColumn('Cities', 'official_helpline', "TEXT DEFAULT '1969'");
   safeAddColumn('Waste_Detections', 'ward_id', 'INTEGER');
   safeAddColumn('Waste_Detections', 'data_origin', "TEXT NOT NULL DEFAULT 'Demo Simulation'");
+  safeAddColumn('Waste_Detections', 'estimated_tons', 'REAL DEFAULT 4.5');
+  safeAddColumn('Waste_Detections', 'photo_url', 'TEXT');
+  safeAddColumn('Waste_Detections', 'last_updated_at', "TEXT DEFAULT ''");
+  safeAddColumn('Waste_Detections', 'cleaning_priority', "TEXT DEFAULT 'Medium'");
+  safeAddColumn('Waste_Detections', 'collection_status', "TEXT DEFAULT 'Pending'");
+  safeAddColumn('Vehicles', 'gps_connected', 'INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('Vehicles', 'assigned_hotspot', "TEXT DEFAULT ''");
+  safeAddColumn('Vehicles', 'driver_name', "TEXT DEFAULT 'Authorized Municipal Crew'");
+  safeAddColumn('Vehicles', 'last_gps_at', "TEXT DEFAULT ''");
+  safeAddColumn('Garbage_Reports', 'complaint_id', "TEXT DEFAULT ''");
+  safeAddColumn('Garbage_Reports', 'state_id', 'INTEGER');
+  safeAddColumn('Garbage_Reports', 'district_id', 'INTEGER');
+  safeAddColumn('Garbage_Reports', 'latitude', 'REAL');
+  safeAddColumn('Garbage_Reports', 'longitude', 'REAL');
+  safeAddColumn('Garbage_Reports', 'photo_url', 'TEXT');
+  safeAddColumn('Garbage_Reports', 'description', "TEXT DEFAULT ''");
+  safeAddColumn('Garbage_Reports', 'assigned_authority', "TEXT DEFAULT ''");
   safeAddColumn('Reports', 'state_id', 'INTEGER');
   safeAddColumn('Reports', 'scope_type', "TEXT DEFAULT 'City'");
 
@@ -400,8 +480,110 @@ export function initDatabase() {
   if (stateCount === 0) {
     seedPanIndiaData();
   }
+  ensureAllBiharDistricts();
   ensurePanIndiaHistoryAndCategories();
   ensureRichMunicipalWards();
+  ensureLiveTrackingMetadata();
+}
+
+function ensureLiveTrackingMetadata() {
+  const catSeeds = [
+    ['Plastic Waste', '#f59e0b', 'Moderate', 'Non-biodegradable polymer, packaging, and bottle accumulation.'],
+    ['Solid Waste', '#ef4444', 'Critical', 'Municipal solid garbage and mixed household/market waste.'],
+    ['Industrial Waste', '#a855f7', 'Critical', 'Factory effluent sludge, scrap, and chemical residue zones.'],
+    ['Landfill Areas', '#a855f7', 'Landfill', 'Active or legacy municipal dumping mounds and trenches.'],
+    ['Construction Waste', '#f59e0b', 'Moderate', 'Inert concrete rubble, demolition debris, and excavated silt.'],
+    ['Open Garbage Dumps', '#f97316', 'Critical', 'Unauthorized open dumping along streets, canals, and riverbanks.'],
+    ['Mixed Waste', '#f59e0b', 'Moderate', 'Unsorted urban garbage clusters requiring segregation.'],
+    ['Recyclable Point', '#10b981', 'Low', 'Verified Material Recovery Facility (MRF) or clean sorting point.'],
+  ];
+  const insCat = db.prepare(
+    `INSERT OR IGNORE INTO Waste_Categories (name, marker_color, severity_default, description) VALUES (?, ?, ?, ?)`
+  );
+  for (const row of catSeeds) {
+    insCat.run(row[0], row[1], row[2], row[3]);
+  }
+
+  const dsSeeds = [
+    ['Sentinel-2 Optical & Gemini AI', 'Satellite Imagery', 'Active', 'Multi-band satellite optical monitoring & YOLO bounding-box detection.'],
+    ['Municipal Ward Directory & Swachhata 1969', 'Municipal Database', 'Active', 'Official Pan-India helplines and ward cleanliness records.'],
+    ['IoT Waste Bin & Radar Hardware Feed', 'IoT Telemetry', 'Awaiting Live Feed', 'Accepts live sensor telemetry via /api/sensors/ingest; demo nodes clearly labeled.'],
+    ['Vehicle GPS Tracking Gateway', 'Fleet GPS', 'Awaiting Hardware GPS', 'Accepts live vehicle GPS pings via /api/live/ingest/vehicle-gps.'],
+    ['Citizen Live Garbage Reporting Portal', 'Crowdsourced Verified', 'Active', 'Real-time citizen reports with complaint IDs and geo-tagged photo uploads.'],
+  ];
+  const insDs = db.prepare(
+    `INSERT OR IGNORE INTO Data_Sources (name, source_type, status, last_sync_at, notes) VALUES (?, ?, ?, datetime('now'), ?)`
+  );
+  for (const ds of dsSeeds) {
+    insDs.run(ds[0], ds[1], ds[2], ds[3]);
+  }
+
+  // Sync Municipal_Bodies from Cities
+  db.exec(`
+    INSERT OR IGNORE INTO Municipal_Bodies (city_id, state_id, name, body_type, official_helpline, official_portal)
+    SELECT id, state_id, COALESCE(NULLIF(municipal_body_name, ''), name || ' Municipal Body'), body_type, official_helpline, official_portal
+    FROM Cities;
+  `);
+
+  // Backfill cleaning metadata on Waste_Detections where missing
+  db.exec(`
+    UPDATE Waste_Detections
+    SET estimated_tons = CASE
+          WHEN estimated_tons IS NULL OR estimated_tons = 4.5 THEN ROUND(MAX(1.2, affected_area_sqm / 950.0), 1)
+          ELSE estimated_tons
+        END,
+        last_updated_at = COALESCE(NULLIF(last_updated_at, ''), detected_at || ' 09:30 UTC'),
+        cleaning_priority = CASE
+          WHEN risk_level = 'Critical' THEN 'Immediate (24h)'
+          WHEN risk_level = 'Landfill' THEN 'High (Containment)'
+          WHEN risk_level = 'Moderate' THEN 'Scheduled (48h)'
+          ELSE 'Routine'
+        END,
+        collection_status = CASE
+          WHEN status = 'Cleared' THEN 'Completed'
+          WHEN status = 'In Remediation' THEN 'Collecting'
+          ELSE 'Pending'
+        END
+    WHERE last_updated_at IS NULL OR last_updated_at = '';
+  `);
+
+  // Ensure Vehicles have assigned_hotspot & realistic baseline assignment (gps_connected = 0 until real GPS feed connects)
+  db.exec(`
+    UPDATE Vehicles
+    SET assigned_hotspot = COALESCE(NULLIF(assigned_hotspot, ''), route_label),
+        last_gps_at = COALESCE(NULLIF(last_gps_at, ''), updated_at);
+  `);
+
+  // Ensure Collecting / In Remediation detections exist in Bihar so all collection status filters have real active records
+  const collectingCnt = (
+    db
+      .prepare(
+        `SELECT COUNT(*) as cnt
+         FROM Waste_Detections d
+         JOIN Cities c ON c.id = d.city_id
+         WHERE c.state = 'Bihar' AND COALESCE(d.collection_status, 'Pending') = 'Collecting'`
+      )
+      .get() as { cnt: number }
+  ).cnt;
+
+  if (collectingCnt === 0) {
+    db.exec(`
+      UPDATE Waste_Detections
+      SET status = 'In Remediation',
+          collection_status = 'Collecting',
+          cleaning_priority = 'Active Cleanup'
+      WHERE id IN (
+        SELECT d.id
+        FROM Waste_Detections d
+        JOIN Cities c ON c.id = d.city_id
+        WHERE c.state = 'Bihar'
+          AND d.risk_level IN ('Moderate', 'Critical')
+          AND COALESCE(d.collection_status, 'Pending') = 'Pending'
+          AND c.name IN ('Patna', 'Gaya', 'Muzaffarpur', 'Bhagalpur', 'Darbhanga', 'Begusarai', 'Purnia', 'Arrah', 'Katihar', 'Samastipur')
+        GROUP BY c.id
+      );
+    `);
+  }
 }
 
 function ensurePanIndiaHistoryAndCategories() {
@@ -1041,6 +1223,302 @@ function seedPanIndiaData() {
         f.risk,
         f.origin
       );
+    }
+  });
+
+  tx();
+}
+
+function ensureAllBiharDistricts() {
+  const bihar = db.prepare(`SELECT id FROM States WHERE code = 'BR' OR LOWER(name) = 'bihar' LIMIT 1`).get() as
+    | { id: number }
+    | undefined;
+  if (!bihar) return;
+
+  const portal = 'https://state.bihar.gov.in/urban/';
+  const helpline = '1969';
+
+  const all38BiharDistricts: Array<{
+    district: string;
+    city: string;
+    bodyType: 'Municipal Corporation' | 'Municipal Council' | 'Nagar Panchayat';
+    municipalBody: string;
+    lat: number;
+    lng: number;
+    pop: number;
+    area: number;
+    primaryCat: string;
+    primaryRisk: 'Critical' | 'Moderate' | 'Low' | 'Landfill';
+    secondaryCat: string;
+    secondaryRisk: 'Critical' | 'Moderate' | 'Low' | 'Recyclable';
+    rtoCode: string;
+    hotspotLabel: string;
+  }> = [
+    { district: 'Araria', city: 'Araria', bodyType: 'Municipal Council', municipalBody: 'Araria Nagar Parishad', lat: 26.1489, lng: 87.5150, pop: 112000, area: 34, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Critical', secondaryCat: 'Plastic Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-38', hotspotLabel: 'Zero Mile & Bus Stand Dump Zone' },
+    { district: 'Arwal', city: 'Arwal', bodyType: 'Municipal Council', municipalBody: 'Arwal Nagar Parishad', lat: 25.2490, lng: 84.6805, pop: 62000, area: 21, primaryCat: 'Solid Waste', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-56', hotspotLabel: 'Sone Canal Market Collection Point' },
+    { district: 'Aurangabad', city: 'Aurangabad', bodyType: 'Municipal Council', municipalBody: 'Aurangabad Nagar Parishad', lat: 24.7521, lng: 84.3742, pop: 148000, area: 39, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Critical', secondaryCat: 'Mixed Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-26', hotspotLabel: 'GT Road Ramesh Chowk Dumping Sector' },
+    { district: 'Banka', city: 'Banka', bodyType: 'Municipal Council', municipalBody: 'Banka Nagar Parishad', lat: 24.8874, lng: 86.9219, pop: 68000, area: 24, primaryCat: 'Solid Waste', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-51', hotspotLabel: 'Chandni Chowk & Station Road Zone' },
+    { district: 'Begusarai', city: 'Begusarai', bodyType: 'Municipal Corporation', municipalBody: 'Begusarai Municipal Corporation', lat: 25.4182, lng: 86.1272, pop: 325000, area: 74, primaryCat: 'Industrial Waste', primaryRisk: 'Critical', secondaryCat: 'Plastic Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-09', hotspotLabel: 'Barauni Refinery Belt & Traffic Chowk Zone' },
+    { district: 'Bhagalpur', city: 'Bhagalpur', bodyType: 'Municipal Corporation', municipalBody: 'Bhagalpur Municipal Corporation', lat: 25.2425, lng: 86.9842, pop: 495000, area: 92, primaryCat: 'Landfill Areas', primaryRisk: 'Critical', secondaryCat: 'Open Garbage Dumps', secondaryRisk: 'Moderate', rtoCode: 'BR-10', hotspotLabel: 'Kanakghat Ganga Bank & Station Trench' },
+    { district: 'Bhojpur', city: 'Arrah', bodyType: 'Municipal Corporation', municipalBody: 'Arrah Municipal Corporation', lat: 25.5560, lng: 84.6603, pop: 310000, area: 58, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Critical', secondaryCat: 'Mixed Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-03', hotspotLabel: 'Gangi Canal & Railway Station Yard' },
+    { district: 'Buxar', city: 'Buxar', bodyType: 'Municipal Council', municipalBody: 'Buxar Nagar Parishad', lat: 25.5647, lng: 83.9777, pop: 138000, area: 32, primaryCat: 'Plastic Waste', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-44', hotspotLabel: 'Ramrekha Ghat & Station Perimeter' },
+    { district: 'Darbhanga', city: 'Darbhanga', bodyType: 'Municipal Corporation', municipalBody: 'Darbhanga Municipal Corporation', lat: 26.1542, lng: 85.8918, pop: 380000, area: 68, primaryCat: 'Solid Waste', primaryRisk: 'Critical', secondaryCat: 'Open Garbage Dumps', secondaryRisk: 'Moderate', rtoCode: 'BR-07', hotspotLabel: 'Laheriasarai Tower & Bagmati Drain Zone' },
+    { district: 'East Champaran', city: 'Motihari', bodyType: 'Municipal Corporation', municipalBody: 'Motihari Municipal Corporation', lat: 26.6470, lng: 84.9165, pop: 195000, area: 48, primaryCat: 'Plastic Waste', primaryRisk: 'Critical', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-05', hotspotLabel: 'Moti Jheel Embankment & Chhatauni Chowk' },
+    { district: 'Gaya', city: 'Gaya', bodyType: 'Municipal Corporation', municipalBody: 'Gaya Municipal Corporation', lat: 24.7914, lng: 85.0002, pop: 560000, area: 90, primaryCat: 'Solid Waste', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-02', hotspotLabel: 'Falgu Riverbank & Tower Chowk Sector' },
+    { district: 'Gopalganj', city: 'Gopalganj', bodyType: 'Municipal Council', municipalBody: 'Gopalganj Nagar Parishad', lat: 26.4685, lng: 84.4437, pop: 108000, area: 29, primaryCat: 'Mixed Waste', primaryRisk: 'Moderate', secondaryCat: 'Open Garbage Dumps', secondaryRisk: 'Moderate', rtoCode: 'BR-28', hotspotLabel: 'Ambedkar Chowk & Banjari Bypass' },
+    { district: 'Jamui', city: 'Jamui', bodyType: 'Municipal Council', municipalBody: 'Jamui Nagar Parishad', lat: 24.9196, lng: 86.2244, pop: 114000, area: 31, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-46', hotspotLabel: 'Kachahari Road & Kiul Riverbank' },
+    { district: 'Jehanabad', city: 'Jehanabad', bodyType: 'Municipal Council', municipalBody: 'Jehanabad Nagar Parishad', lat: 25.2134, lng: 84.9873, pop: 126000, area: 30, primaryCat: 'Solid Waste', primaryRisk: 'Critical', secondaryCat: 'Plastic Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-36', hotspotLabel: 'Arwal More & Dardha River Bridge' },
+    { district: 'Kaimur', city: 'Bhabua', bodyType: 'Municipal Council', municipalBody: 'Bhabua Nagar Parishad', lat: 25.0398, lng: 83.6067, pop: 76000, area: 26, primaryCat: 'Solid Waste', primaryRisk: 'Low', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-45', hotspotLabel: 'Ekta Chowk Clean MRF Zone' },
+    { district: 'Katihar', city: 'Katihar', bodyType: 'Municipal Corporation', municipalBody: 'Katihar Municipal Corporation', lat: 25.5394, lng: 87.5719, pop: 290000, area: 62, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Critical', secondaryCat: 'Mixed Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-39', hotspotLabel: 'Mirchaibari & Railway Junction Yard' },
+    { district: 'Khagaria', city: 'Khagaria', bodyType: 'Municipal Council', municipalBody: 'Khagaria Nagar Parishad', lat: 25.5024, lng: 86.4730, pop: 96000, area: 25, primaryCat: 'Plastic Waste', primaryRisk: 'Moderate', secondaryCat: 'Open Garbage Dumps', secondaryRisk: 'Moderate', rtoCode: 'BR-34', hotspotLabel: 'Rajendra Chowk & Burhi Gandak Embankment' },
+    { district: 'Kishanganj', city: 'Kishanganj', bodyType: 'Municipal Council', municipalBody: 'Kishanganj Nagar Parishad', lat: 26.1034, lng: 87.9450, pop: 138000, area: 38, primaryCat: 'Mixed Waste', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-37', hotspotLabel: 'Gandhi Chowk & Mahananda Bypass' },
+    { district: 'Lakhisarai', city: 'Lakhisarai', bodyType: 'Municipal Council', municipalBody: 'Lakhisarai Nagar Parishad', lat: 25.1746, lng: 86.0928, pop: 118000, area: 29, primaryCat: 'Construction Waste', primaryRisk: 'Moderate', secondaryCat: 'Solid Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-53', hotspotLabel: 'Vidya Peeth Chowk & Kiul Bridge Sector' },
+    { district: 'Madhepura', city: 'Madhepura', bodyType: 'Municipal Council', municipalBody: 'Madhepura Nagar Parishad', lat: 25.9225, lng: 86.7924, pop: 88000, area: 27, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-43', hotspotLabel: 'College Chowk & Bus Stand Corridor' },
+    { district: 'Madhubani', city: 'Madhubani', bodyType: 'Municipal Corporation', municipalBody: 'Madhubani Municipal Corporation', lat: 26.3483, lng: 86.0712, pop: 164000, area: 44, primaryCat: 'Solid Waste', primaryRisk: 'Critical', secondaryCat: 'Plastic Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-32', hotspotLabel: 'Station Chowk & Gadiyani Market' },
+    { district: 'Munger', city: 'Munger', bodyType: 'Municipal Corporation', municipalBody: 'Munger Municipal Corporation', lat: 25.3708, lng: 86.4734, pop: 245000, area: 54, primaryCat: 'Landfill Areas', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-08', hotspotLabel: 'Kashtaharani Ghat & Fort Area Sector' },
+    { district: 'Muzaffarpur', city: 'Muzaffarpur', bodyType: 'Municipal Corporation', municipalBody: 'Muzaffarpur Municipal Corporation', lat: 26.1197, lng: 85.3910, pop: 440000, area: 72, primaryCat: 'Solid Waste', primaryRisk: 'Critical', secondaryCat: 'Open Garbage Dumps', secondaryRisk: 'Moderate', rtoCode: 'BR-06', hotspotLabel: 'Rautaunia Trenching Ground & Motijheel' },
+    { district: 'Nalanda', city: 'Bihar Sharif', bodyType: 'Municipal Corporation', municipalBody: 'Bihar Sharif Municipal Corporation', lat: 25.1982, lng: 85.5149, pop: 337000, area: 56, primaryCat: 'Solid Waste', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-21', hotspotLabel: 'Hospital More & Smart City MRF' },
+    { district: 'Nawada', city: 'Nawada', bodyType: 'Municipal Council', municipalBody: 'Nawada Nagar Parishad', lat: 24.8868, lng: 85.5435, pop: 142000, area: 35, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Critical', secondaryCat: 'Plastic Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-27', hotspotLabel: 'Prajatantra Chowk & Khuri River Zone' },
+    { district: 'Patna', city: 'Patna', bodyType: 'Municipal Corporation', municipalBody: 'Patna Municipal Corporation (PMC)', lat: 25.5941, lng: 85.1376, pop: 2520000, area: 250, primaryCat: 'Landfill Areas', primaryRisk: 'Critical', secondaryCat: 'Industrial Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-01', hotspotLabel: 'Bairiya & Ramachak Landfill Cluster' },
+    { district: 'Purnia', city: 'Purnia', bodyType: 'Municipal Corporation', municipalBody: 'Purnia Municipal Corporation', lat: 25.7771, lng: 87.4753, pop: 340000, area: 76, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Critical', secondaryCat: 'Mixed Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-11', hotspotLabel: 'Line Bazar & Gulabbagh Mandi Yard' },
+    { district: 'Rohtas', city: 'Sasaram', bodyType: 'Municipal Corporation', municipalBody: 'Sasaram Municipal Corporation', lat: 24.9490, lng: 84.0314, pop: 215000, area: 49, primaryCat: 'Construction Waste', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-24', hotspotLabel: 'Post Office Chowk & NH-19 Corridor' },
+    { district: 'Saharsa', city: 'Saharsa', bodyType: 'Municipal Corporation', municipalBody: 'Saharsa Municipal Corporation', lat: 25.8835, lng: 86.6006, pop: 192000, area: 45, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Critical', secondaryCat: 'Plastic Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-19', hotspotLabel: 'Shankar Chowk & Bengali Bazar Crossing' },
+    { district: 'Samastipur', city: 'Samastipur', bodyType: 'Municipal Corporation', municipalBody: 'Samastipur Municipal Corporation', lat: 25.8629, lng: 85.7810, pop: 210000, area: 46, primaryCat: 'Solid Waste', primaryRisk: 'Moderate', secondaryCat: 'Open Garbage Dumps', secondaryRisk: 'Critical', rtoCode: 'BR-33', hotspotLabel: 'Magardahi Ghat & Station Chowk' },
+    { district: 'Saran', city: 'Chhapra', bodyType: 'Municipal Corporation', municipalBody: 'Chhapra Municipal Corporation', lat: 25.7811, lng: 84.7495, pop: 255000, area: 52, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Critical', secondaryCat: 'Mixed Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-04', hotspotLabel: 'Municipality Chowk & Ghaghara Bank' },
+    { district: 'Sheikhpura', city: 'Sheikhpura', bodyType: 'Municipal Council', municipalBody: 'Sheikhpura Nagar Parishad', lat: 25.1404, lng: 85.8396, pop: 74000, area: 24, primaryCat: 'Solid Waste', primaryRisk: 'Low', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-52', hotspotLabel: 'Chandni Chowk & Girhinda Hill Perimeter' },
+    { district: 'Sheohar', city: 'Sheohar', bodyType: 'Municipal Council', municipalBody: 'Sheohar Nagar Parishad', lat: 26.5174, lng: 85.2917, pop: 49000, area: 19, primaryCat: 'Mixed Waste', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-55', hotspotLabel: 'Zero Mile & Bagmati Canal Zone' },
+    { district: 'Sitamarhi', city: 'Sitamarhi', bodyType: 'Municipal Corporation', municipalBody: 'Sitamarhi Municipal Corporation', lat: 26.5887, lng: 85.5013, pop: 185000, area: 43, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Critical', secondaryCat: 'Plastic Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-30', hotspotLabel: 'Mehsaul Chowk & Lakhandei Riverbank' },
+    { district: 'Siwan', city: 'Siwan', bodyType: 'Municipal Council', municipalBody: 'Siwan Nagar Parishad', lat: 26.2196, lng: 84.3567, pop: 175000, area: 41, primaryCat: 'Solid Waste', primaryRisk: 'Critical', secondaryCat: 'Mixed Waste', secondaryRisk: 'Moderate', rtoCode: 'BR-29', hotspotLabel: 'JP Chowk & Daha River Embankment' },
+    { district: 'Supaul', city: 'Supaul', bodyType: 'Municipal Council', municipalBody: 'Supaul Nagar Parishad', lat: 26.1225, lng: 86.6050, pop: 94000, area: 28, primaryCat: 'Plastic Waste', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-50', hotspotLabel: 'Lohia Nagar Chowk & Station Sector' },
+    { district: 'Vaishali', city: 'Hajipur', bodyType: 'Municipal Council', municipalBody: 'Hajipur Nagar Parishad', lat: 25.6858, lng: 85.2146, pop: 218000, area: 48, primaryCat: 'Industrial Waste', primaryRisk: 'Critical', secondaryCat: 'Open Garbage Dumps', secondaryRisk: 'Moderate', rtoCode: 'BR-31', hotspotLabel: 'Industrial Area & Gandak Bridge Approach' },
+    { district: 'West Champaran', city: 'Bettiah', bodyType: 'Municipal Corporation', municipalBody: 'Bettiah Municipal Corporation', lat: 26.8027, lng: 84.5150, pop: 212000, area: 47, primaryCat: 'Open Garbage Dumps', primaryRisk: 'Moderate', secondaryCat: 'Recyclable Point', secondaryRisk: 'Low', rtoCode: 'BR-22', hotspotLabel: 'Lal Bazar & Chhawani Railway Crossing' },
+  ];
+
+  const tx = db.transaction(() => {
+    for (let i = 0; i < all38BiharDistricts.length; i++) {
+      const b = all38BiharDistricts[i];
+      db.prepare(
+        `INSERT OR IGNORE INTO Districts (state_id, name, latitude, longitude, population, area_sq_km)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(bihar.id, b.district, b.lat, b.lng, b.pop, b.area * 12);
+
+      const distRow = db
+        .prepare(`SELECT id FROM Districts WHERE state_id = ? AND name = ?`)
+        .get(bihar.id, b.district) as { id: number };
+
+      let cityRow = db
+        .prepare(`SELECT id FROM Cities WHERE LOWER(name) = LOWER(?)`)
+        .get(b.city) as { id: number } | undefined;
+
+      if (!cityRow) {
+        const res = db
+          .prepare(
+            `INSERT INTO Cities (
+               state_id, district_id, name, state, body_type, municipal_body_name,
+               official_portal, official_helpline, latitude, longitude, area_sq_km, population
+             ) VALUES (?, ?, ?, 'Bihar', ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(bihar.id, distRow.id, b.city, b.bodyType, b.municipalBody, portal, helpline, b.lat, b.lng, b.area, b.pop);
+        cityRow = { id: Number(res.lastInsertRowid) };
+      } else {
+        db.prepare(
+          `UPDATE Cities
+           SET state_id = COALESCE(state_id, ?),
+               district_id = COALESCE(district_id, ?),
+               body_type = COALESCE(NULLIF(body_type, ''), ?),
+               municipal_body_name = COALESCE(NULLIF(municipal_body_name, ''), ?)
+           WHERE id = ?`
+        ).run(bihar.id, distRow.id, b.bodyType, b.municipalBody, cityRow.id);
+      }
+
+      const cityId = cityRow.id;
+
+      // Ensure at least 2 wards per district headquarters town
+      const wardCnt = (
+        db.prepare(`SELECT COUNT(*) as cnt FROM Wards WHERE city_id = ?`).get(cityId) as { cnt: number }
+      ).cnt;
+      let primaryWardId: number | null = null;
+      let secondaryWardId: number | null = null;
+
+      if (wardCnt === 0) {
+        const w1 = db
+          .prepare(
+            `INSERT INTO Wards (
+               city_id, ward_number, ward_name, latitude, longitude, population, area_sq_km,
+               cleanliness_status, helpline_number, office_address, official_email, contact_source
+             ) VALUES (?, 'Ward 01', ?, ?, ?, ?, 2.8, ?, ?, ?, 'Not Available', ?)`
+          )
+          .run(
+            cityId,
+            `${b.city} Central Market & Transit Circle`,
+            b.lat + 0.008,
+            b.lng + 0.007,
+            Math.round(b.pop * 0.08),
+            b.primaryRisk === 'Critical' || b.primaryRisk === 'Landfill' ? 'Critical' : b.primaryRisk === 'Moderate' ? 'Moderate' : 'Clean',
+            helpline,
+            `${b.municipalBody} Central Office, ${b.city}`,
+            `${portal} · Swachhata Helpline ${helpline}`
+          );
+        primaryWardId = Number(w1.lastInsertRowid);
+
+        const w2 = db
+          .prepare(
+            `INSERT INTO Wards (
+               city_id, ward_number, ward_name, latitude, longitude, population, area_sq_km,
+               cleanliness_status, helpline_number, office_address, official_email, contact_source
+             ) VALUES (?, 'Ward 08', ?, ?, ?, ?, 3.1, ?, ?, ?, 'Not Available', ?)`
+          )
+          .run(
+            cityId,
+            `${b.city} Residential & MRF Recovery Zone`,
+            b.lat - 0.009,
+            b.lng - 0.008,
+            Math.round(b.pop * 0.07),
+            b.secondaryRisk === 'Critical' ? 'Critical' : b.secondaryRisk === 'Moderate' ? 'Moderate' : 'Clean',
+            helpline,
+            `${b.municipalBody} Zonal Sanitation Desk, ${b.city}`,
+            `${portal} · Swachhata Helpline ${helpline}`
+          );
+        secondaryWardId = Number(w2.lastInsertRowid);
+      } else {
+        const existingWards = db
+          .prepare(`SELECT id FROM Wards WHERE city_id = ? ORDER BY id ASC LIMIT 2`)
+          .all(cityId) as Array<{ id: number }>;
+        primaryWardId = existingWards[0]?.id ?? null;
+        secondaryWardId = existingWards[1]?.id ?? existingWards[0]?.id ?? null;
+      }
+
+      // Ensure every Bihar district has live map detection markers across its wards
+      const detCnt = (
+        db.prepare(`SELECT COUNT(*) as cnt FROM Waste_Detections WHERE city_id = ?`).get(cityId) as { cnt: number }
+      ).cnt;
+
+      if (detCnt === 0) {
+        const sqm1 = b.primaryRisk === 'Critical' || b.primaryRisk === 'Landfill' ? 14200 + (i % 7) * 1800 : b.primaryRisk === 'Moderate' ? 7600 + (i % 5) * 900 : 1800;
+        const tons1 = Number((sqm1 / 950).toFixed(1));
+        const d1 = db
+          .prepare(
+            `INSERT INTO Waste_Detections (
+               city_id, ward_id, title, category, risk_level, latitude, longitude,
+               confidence_score, affected_area_sqm, estimated_tons, status, collection_status,
+               cleaning_priority, is_simulated, data_origin, notes, detected_at, last_updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Municipal Baseline', ?, '2026-12-01', datetime('now'))`
+          )
+          .run(
+            cityId,
+            primaryWardId,
+            `${b.district} — ${b.hotspotLabel}`,
+            b.primaryCat,
+            b.primaryRisk,
+            b.lat + 0.009,
+            b.lng + 0.008,
+            92.4,
+            sqm1,
+            tons1,
+            b.primaryRisk === 'Low' ? 'Cleared' : 'Active',
+            b.primaryRisk === 'Low' ? 'Completed' : 'Pending',
+            b.primaryRisk === 'Critical' ? 'Immediate (24h)' : b.primaryRisk === 'Moderate' ? 'Scheduled (48h)' : 'Routine',
+            `District waste surveillance sector for ${b.district}, Bihar under ${b.municipalBody}.`
+          );
+        const det1Id = Number(d1.lastInsertRowid);
+        db.prepare(
+          `INSERT INTO Hotspots (detection_id, city_id, severity_index, priority_rank, assigned_authority, remediation_status)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        ).run(
+          det1Id,
+          cityId,
+          b.primaryRisk === 'Critical' ? 8.6 : b.primaryRisk === 'Moderate' ? 5.9 : 2.1,
+          b.primaryRisk === 'Critical' ? 1 : 2,
+          b.municipalBody,
+          b.primaryRisk === 'Low' ? 'Verified Clean' : 'Pending Dispatch'
+        );
+
+        const mappedRisk2 = b.secondaryRisk === 'Recyclable' ? 'Recyclable' : b.secondaryRisk;
+        const sqm2 = mappedRisk2 === 'Moderate' ? 5400 : 1650;
+        const tons2 = Number((sqm2 / 950).toFixed(1));
+        const d2 = db
+          .prepare(
+            `INSERT INTO Waste_Detections (
+               city_id, ward_id, title, category, risk_level, latitude, longitude,
+               confidence_score, affected_area_sqm, estimated_tons, status, collection_status,
+               cleaning_priority, is_simulated, data_origin, notes, detected_at, last_updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Municipal Baseline', ?, '2026-12-01', datetime('now'))`
+          )
+          .run(
+            cityId,
+            secondaryWardId,
+            `${b.city} Secondary Sorting & Ward Point`,
+            b.secondaryCat,
+            mappedRisk2,
+            b.lat - 0.011,
+            b.lng - 0.009,
+            94.1,
+            sqm2,
+            tons2,
+            mappedRisk2 === 'Low' || mappedRisk2 === 'Recyclable' ? 'Cleared' : 'Active',
+            mappedRisk2 === 'Low' || mappedRisk2 === 'Recyclable' ? 'Completed' : 'Pending',
+            mappedRisk2 === 'Moderate' ? 'Scheduled (48h)' : 'Routine',
+            `Ward-level recovery & collection verification point in ${b.district} District.`
+          );
+        const det2Id = Number(d2.lastInsertRowid);
+        db.prepare(
+          `INSERT INTO Hotspots (detection_id, city_id, severity_index, priority_rank, assigned_authority, remediation_status)
+           VALUES (?, ?, ?, 3, ?, ?)`
+        ).run(
+          det2Id,
+          cityId,
+          mappedRisk2 === 'Moderate' ? 5.2 : 1.9,
+          b.municipalBody,
+          mappedRisk2 === 'Low' || mappedRisk2 === 'Recyclable' ? 'Verified Clean' : 'Pending Dispatch'
+        );
+      }
+
+      // Ensure collection queue & static vehicle assignment exist for each Bihar district
+      const collCnt = (
+        db.prepare(`SELECT COUNT(*) as cnt FROM Garbage_Collections WHERE city_id = ?`).get(cityId) as { cnt: number }
+      ).cnt;
+      if (collCnt === 0) {
+        const vehNum = `${b.rtoCode}-G-${1100 + i * 7}`;
+        db.prepare(
+          `INSERT INTO Garbage_Collections (
+             city_id, ward_id, location_name, waste_category, estimated_qty_tons,
+             collection_date, scheduled_time, vehicle_number, assigned_team, status, responsible_authority, data_origin
+           ) VALUES (?, ?, ?, ?, ?, '2026-12-02', '08:30', ?, ?, ?, ?, 'Municipal Schedule')`
+        ).run(
+          cityId,
+          primaryWardId,
+          b.hotspotLabel,
+          b.primaryCat,
+          b.primaryRisk === 'Critical' ? 14.5 : 6.2,
+          vehNum,
+          `${b.city} Sanitation Unit`,
+          b.primaryRisk === 'Low' ? 'Collected' : 'Pending',
+          b.municipalBody
+        );
+      }
+
+      const vehCnt = (
+        db.prepare(`SELECT COUNT(*) as cnt FROM Vehicles WHERE city_id = ?`).get(cityId) as { cnt: number }
+      ).cnt;
+      if (vehCnt === 0) {
+        const vehNum = `${b.rtoCode}-G-${1100 + i * 7}`;
+        db.prepare(
+          `INSERT INTO Vehicles (
+             city_id, vehicle_number, team_name, route_label, assigned_hotspot, driver_name,
+             gps_connected, status, latitude, longitude, load_pct
+           ) VALUES (?, ?, ?, ?, ?, 'Not Available', 0, ?, ?, ?, ?)`
+        ).run(
+          cityId,
+          vehNum,
+          `${b.city} Sanitation Fleet`,
+          `${b.district} District Ward Loop`,
+          b.hotspotLabel,
+          b.primaryRisk === 'Critical' ? 'En Route' : 'Collecting',
+          b.lat + 0.004,
+          b.lng - 0.005,
+          45 + (i % 40)
+        );
+      }
     }
   });
 

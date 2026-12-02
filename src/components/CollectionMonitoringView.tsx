@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
+import { Truck, Radio, MapPin } from 'lucide-react';
 import { apiFetch } from '../api';
-import { AuthUser, City, CollectionRecord, DistrictInfo, StateInfo } from '../types';
+import { AuthUser, City, CollectionRecord, DistrictInfo, StateInfo, VehicleRecord } from '../types';
 
 interface CollectionMonitoringViewProps {
   cities: City[];
@@ -31,7 +32,10 @@ export function CollectionMonitoringView({
   const [states, setStates] = useState<StateInfo[]>([]);
   const [districts, setDistricts] = useState<DistrictInfo[]>([]);
   const [collections, setCollections] = useState<CollectionRecord[]>([]);
+  const [vehicles, setVehicles] = useState<VehicleRecord[]>([]);
+  const [selectedVehicle, setSelectedVehicle] = useState<VehicleRecord | null>(null);
   const [summary, setSummary] = useState<CollectionSummary | null>(null);
+  const [sseActive, setSseActive] = useState<boolean>(false);
 
   const [stateFilter, setStateFilter] = useState<string>('all');
   const [districtFilter, setDistrictFilter] = useState<string>('all');
@@ -70,16 +74,33 @@ export function CollectionMonitoringView({
         setSummary(res.summary);
       })
       .catch(() => {});
+
+    const vParams = new URLSearchParams();
+    if (stateFilter !== 'all') vParams.set('stateId', stateFilter);
+    if (cityFilter !== 'all') vParams.set('cityId', cityFilter);
+    apiFetch<{ vehicles: VehicleRecord[] }>(`/api/traffic-pollution?${vParams.toString()}`)
+      .then((res) => setVehicles(res.vehicles))
+      .catch(() => {});
   };
 
   useEffect(() => {
     loadCollections();
   }, [stateFilter, districtFilter, cityFilter, categoryFilter, statusFilter, dateFilter]);
 
+  useEffect(() => {
+    const es = new EventSource('/api/live/stream');
+    es.addEventListener('connected', () => setSseActive(true));
+    es.addEventListener('collection:updated', loadCollections);
+    es.addEventListener('vehicle:gps', loadCollections);
+    es.addEventListener('report:created', loadCollections);
+    es.onerror = () => setSseActive(false);
+    return () => es.close();
+  }, [stateFilter, districtFilter, cityFilter, categoryFilter, statusFilter, dateFilter]);
+
   const handleStatusChange = async (rec: CollectionRecord, nextStatus: CollectionRecord['status']) => {
     if (
       !user ||
-      !['National Administrator', 'Administrator', 'State Administrator', 'Municipal Authority'].includes(
+      !['National Administrator', 'State Administrator', 'Municipal Authority'].includes(
         user.role
       )
     ) {
@@ -106,17 +127,23 @@ export function CollectionMonitoringView({
     return <span className="text-blue-400 font-semibold">◆ Collecting (Blue)</span>;
   };
 
+  const totalVehicles = vehicles.length;
+  const activeDutyVehicles = vehicles.filter((v) => v.status === 'Collecting' || v.status === 'En Route').length;
+  const availableIdleVehicles = vehicles.filter((v) => v.status === 'Idle').length;
+  const gpsLiveCount = vehicles.filter((v) => v.gps_connected === 1).length;
+  const pendingCount = collections.filter((c) => c.status === 'Pending' || c.status === 'Overdue').length;
+
   const nationalCards = [
-    { label: 'Monitored Cities', value: summary?.totalCities ?? 0 },
+    { label: 'Total Vehicles', value: totalVehicles, accent: 'text-blue-400' },
+    { label: 'Active On Duty', value: activeDutyVehicles, accent: 'text-cyan-400' },
+    { label: 'Available (Idle)', value: availableIdleVehicles, accent: 'text-emerald-400' },
+    { label: 'Live GPS Connected', value: gpsLiveCount, accent: gpsLiveCount > 0 ? 'text-emerald-500' : 'text-amber-500' },
+    { label: 'Completed Ops', value: summary?.completedOperations ?? 0, accent: 'text-emerald-500' },
+    { label: 'Pending Collection', value: pendingCount, accent: 'text-amber-500' },
+    { label: 'Critical Awaiting', value: summary?.criticalHotspots ?? 0, accent: 'text-rose-500' },
+    { label: 'Cleared Tonnage', value: `${summary?.totalWasteCollectedTons ?? 0} t`, accent: 'text-emerald-500' },
+    { label: 'Pending Tonnage', value: `${summary?.totalWastePendingTons ?? 0} t`, accent: 'text-amber-400' },
     { label: 'Monitored Wards', value: summary?.totalWards ?? 0 },
-    { label: 'Collection Locations', value: summary?.totalLocations ?? 0 },
-    { label: 'Waste Collected', value: `${summary?.totalWasteCollectedTons ?? 0} t`, accent: 'text-emerald-500' },
-    { label: 'Pending Collection', value: `${summary?.totalWastePendingTons ?? 0} t`, accent: 'text-amber-500' },
-    { label: 'Critical Hotspots', value: summary?.criticalHotspots ?? 0, accent: 'text-rose-500' },
-    { label: 'Active Vehicles', value: summary?.activeVehicles ?? 0, accent: 'text-blue-400' },
-    { label: 'Completed Ops', value: summary?.completedOperations ?? 0, accent: 'text-emerald-400' },
-    { label: 'Industrial Output', value: `${summary?.industrialWasteDailyTons ?? 0} t/d`, accent: 'text-purple-400' },
-    { label: 'Landfill Sites', value: summary?.totalLandfills ?? 0, accent: 'text-purple-400' },
   ];
 
   const filteredCities = cities.filter(
@@ -125,16 +152,24 @@ export function CollectionMonitoringView({
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-display font-bold text-slate-900 dark:text-white">
-          ALL INDIA GARBAGE COLLECTION MONITORING
-        </h1>
-        <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-          National, state, district, city, and ward-level garbage pickup schedules, active trucks, and overdue alerts.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-display font-bold text-slate-900 dark:text-white">
+            INDIA LIVE GARBAGE COLLECTION MONITORING
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
+            National, state, district, city, and ward-level garbage pickup schedules, GPS vehicle fleet, and overdue alerts.
+          </p>
+        </div>
+        <div className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1526] px-3 py-1.5 text-xs font-mono self-start">
+          <Radio className={`w-3.5 h-3.5 ${sseActive ? 'text-emerald-500' : 'text-slate-400'}`} />
+          <span className={sseActive ? 'text-emerald-500' : 'text-slate-400'}>
+            {sseActive ? 'SSE Auto-Sync Active' : 'Connecting Stream...'}
+          </span>
+        </div>
       </div>
 
-      {/* 10 National KPI Cards */}
+      {/* 10 National Fleet & Collection KPI Cards (§7) */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
         {nationalCards.map((c) => (
           <div key={c.label} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1526] p-4">
@@ -144,6 +179,81 @@ export function CollectionMonitoringView({
             </div>
           </div>
         ))}
+      </div>
+
+      {/* Live Vehicle GPS Fleet & Assignment Panel (§7) */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0D1526] p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+              <Truck className="w-4 h-4 text-blue-500" />
+              <span>Garbage Collection Vehicles &amp; GPS Telemetry</span>
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {gpsLiveCount > 0
+                ? `${gpsLiveCount} vehicle(s) transmitting live GPS coordinates.`
+                : 'Hardware GPS feed currently unconnected — showing municipal route assignments (vehicles are not marked live without real GPS pings).'}
+            </p>
+          </div>
+          <span className="text-[11px] font-mono text-blue-400">
+            Click any vehicle to inspect 8 GPS &amp; crew fields
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          {vehicles.slice(0, 9).map((v) => {
+            const active = selectedVehicle?.id === v.id;
+            return (
+              <button
+                key={v.id}
+                type="button"
+                onClick={() => setSelectedVehicle(active ? null : v)}
+                className={`text-left rounded-xl border p-3.5 transition-colors ${
+                  active
+                    ? 'border-blue-500 bg-blue-500/10'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 hover:border-blue-500/40'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs font-bold text-slate-900 dark:text-white">
+                    {v.vehicle_number}
+                  </span>
+                  <span
+                    className={`text-[10px] font-mono font-semibold ${
+                      v.gps_connected ? 'text-emerald-500' : 'text-amber-500'
+                    }`}
+                  >
+                    {v.gps_connected ? '● LIVE GPS' : '○ GPS Offline'}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-600 dark:text-slate-300 mt-1 truncate">
+                  {v.city_name}, {v.state_name} · {v.vehicle_type}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                  {v.status} · {v.assigned_hotspot || v.route_label}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        {selectedVehicle && (
+          <div className="rounded-xl border border-blue-500/40 bg-slate-950/60 p-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div><span className="text-slate-400 block">Registration No.</span><strong className="font-mono text-white">{selectedVehicle.vehicle_number}</strong></div>
+            <div><span className="text-slate-400 block">Vehicle Type</span><strong className="text-slate-200">{selectedVehicle.vehicle_type}</strong></div>
+            <div><span className="text-slate-400 block">Assigned Ward</span><strong className="text-slate-200">{selectedVehicle.ward_number || 'Citywide Zone'}</strong></div>
+            <div><span className="text-slate-400 block">Driver / Team</span><strong className="text-slate-200">{selectedVehicle.driver_name || selectedVehicle.team_name}</strong></div>
+            <div><span className="text-slate-400 block">GPS Location</span><strong className="font-mono text-cyan-400">{selectedVehicle.latitude.toFixed(4)}° N, {selectedVehicle.longitude.toFixed(4)}° E</strong></div>
+            <div><span className="text-slate-400 block">Assigned Hotspot</span><strong className="text-slate-200">{selectedVehicle.assigned_hotspot || selectedVehicle.route_label}</strong></div>
+            <div><span className="text-slate-400 block">Collection Status</span><strong className="text-emerald-400">{selectedVehicle.status} ({selectedVehicle.load_pct}% load)</strong></div>
+            <div>
+              <span className="text-slate-400 block">Last GPS Update</span>
+              <strong className="font-mono text-slate-300">
+                {selectedVehicle.gps_connected ? selectedVehicle.last_gps_at : 'GPS Not Connected'}
+              </strong>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Aerial Drone Fleet & Transfer Station Feed */}
@@ -169,7 +279,7 @@ export function CollectionMonitoringView({
               Drone-Verified Transfer Stations &amp; Tipper Dispatch Alignment
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed max-w-2xl">
-              Scheduled ward pickups are cross-checked against overhead drone hub audits and live truck telemetry so overdue wards receive immediate rerouted capacity.
+              Scheduled ward pickups are cross-checked against overhead drone hub audits and GPS gateway pings so overdue wards receive immediate rerouted capacity.
             </p>
           </div>
           <div className="flex flex-wrap gap-6 text-xs font-mono tabular-nums pt-1 border-t border-slate-200/80 dark:border-slate-800">
@@ -289,7 +399,10 @@ export function CollectionMonitoringView({
               {collections.map((rec) => (
                 <tr key={rec.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                   <td className="py-2.5 pr-3">
-                    <div className="font-medium text-slate-900 dark:text-white">{rec.location_name}</div>
+                    <div className="font-medium text-slate-900 dark:text-white flex items-center gap-1">
+                      <MapPin className="w-3 h-3 text-emerald-500 shrink-0" />
+                      <span>{rec.location_name}</span>
+                    </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
                       {rec.city_name}, {rec.state_name} · {rec.data_origin}
                     </div>

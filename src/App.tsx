@@ -51,6 +51,7 @@ import { ReportsView } from './components/ReportsView';
 import { AboutAndUsersView } from './components/AboutAndUsersView';
 import { AuthModal } from './components/AuthModal';
 import { ReportGarbageModal } from './components/ReportGarbageModal';
+import { FloatingNeuronexAssistant } from './components/FloatingNeuronexAssistant';
 
 interface ToastMessage {
   id: number;
@@ -61,7 +62,7 @@ interface ToastMessage {
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: any }> = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'dashboard', label: 'National Dashboard', icon: LayoutDashboard },
-  { id: 'map', label: 'India Intelligence Map', icon: MapPin },
+  { id: 'map', label: 'Bihar Live Garbage Map', icon: MapPin },
   { id: 'advanced-map', label: 'Advanced Map Views', icon: Globe },
   { id: 'directory', label: 'Municipal Directory', icon: Building2 },
   { id: 'collections', label: 'Garbage Collections', icon: Truck },
@@ -599,6 +600,7 @@ export default function App() {
               {section === 'map' && (
                 <SmartWasteMap
                   cities={overview?.cities ?? []}
+                  overview={overview}
                   initialSelectedDetection={selectedMapDetection}
                   initialStateId={mapStateId}
                   initialCategoryFilter={mapCategoryFilter}
@@ -608,7 +610,7 @@ export default function App() {
                     handleOpenReportGarbageModal({
                       cityId: prefill?.cityId,
                       wardId: prefill?.wardId,
-                      mode: 'Report Garbage',
+                      mode: prefill?.mode || 'Report Garbage',
                     })
                   }
                 />
@@ -738,8 +740,11 @@ export default function App() {
         onSubmitted={fetchOverview}
       />
 
+      {/* Floating NEURONEX AI Quick Assistant */}
+      {section !== 'assistant' && <FloatingNeuronexAssistant />}
+
       {/* Toast Stack */}
-      <div className="fixed bottom-4 right-4 z-50 space-y-2 max-w-sm">
+      <div className="fixed bottom-4 left-4 z-50 space-y-2 max-w-sm">
         {toasts.map((t) => (
           <div
             key={t.id}

@@ -150,8 +150,18 @@ export interface WasteDetection {
   city_state?: string;
   state_id?: number;
   district_id?: number;
+  district_name?: string;
+  ward_number?: string;
+  ward_name?: string;
+  municipal_body_name?: string;
+  official_helpline?: string;
+  official_portal?: string;
+  sanitation_inspector_name?: string;
+  office_address?: string;
   location_id: number | null;
   satellite_image_id: number | null;
+  satellite_image_url?: string | null;
+  photo_url?: string | null;
   hotspot_id?: number;
   title: string;
   category:
@@ -168,11 +178,15 @@ export interface WasteDetection {
   longitude: number;
   confidence_score: number;
   affected_area_sqm: number;
+  estimated_tons?: number;
   status: 'Active' | 'In Remediation' | 'Cleared';
+  collection_status?: string;
+  cleaning_priority?: string;
   is_simulated: number;
   data_origin?: string;
   notes: string | null;
   detected_at: string;
+  last_updated_at?: string;
   severity_index?: number;
   priority_rank?: number;
   assigned_authority?: string;
@@ -249,13 +263,72 @@ export interface VehicleRecord {
   ward_id: number | null;
   ward_number?: string;
   team_name: string;
+  driver_name?: string;
   vehicle_type: string;
   status: 'Collecting' | 'En Route' | 'Idle' | 'Maintenance';
   latitude: number;
   longitude: number;
   route_label: string;
+  assigned_hotspot?: string;
+  gps_connected?: number;
+  last_gps_at?: string;
   load_pct: number;
   updated_at: string;
+}
+
+export interface StateLiveStats {
+  state_id: number;
+  state_name: string;
+  total_districts: number;
+  total_cities: number;
+  total_detections: number;
+  critical_hotspots: number;
+  moderate_locations: number;
+  clean_areas: number;
+  estimated_garbage_tons: number;
+  total_vehicles: number;
+  pending_collections: number;
+  completed_collections: number;
+}
+
+export interface DistrictLiveStats {
+  district_id: number;
+  district_name: string;
+  state_name: string;
+  total_hotspots: number;
+  critical_locations: number;
+  moderate_locations: number;
+  clean_locations: number;
+  estimated_garbage_tons: number;
+  pending_collections: number;
+  completed_collections: number;
+  last_detection_at: string | null;
+  category_breakdown: Array<{ category: string; count: number }>;
+}
+
+export interface CitizenGarbageReport {
+  id: number;
+  complaint_id: string;
+  state_id?: number | null;
+  district_id?: number | null;
+  city_id: number;
+  city_name?: string;
+  state_name?: string;
+  ward_id?: number | null;
+  ward_number?: string;
+  ward_name?: string;
+  report_type: 'Report Garbage' | 'Request Collection';
+  location_desc: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  waste_category: string;
+  severity: string;
+  photo_url?: string | null;
+  description?: string;
+  reporter_name: string;
+  assigned_authority?: string;
+  status: 'Submitted' | 'Under Verification' | 'Assigned' | 'Cleaning in Progress' | 'Resolved' | 'Rejected' | 'Open';
+  created_at: string;
 }
 
 export interface AirTrafficRecord {
@@ -462,11 +535,15 @@ export interface OverviewData {
     totalAreasMonitored: number;
     wasteHotspotsDetected: number;
     criticalWasteZones: number;
+    totalCleanAreas?: number;
     recyclableWasteLocations: number;
     totalAreaCoveredSqKm: number;
     aiDetectionAccuracy: number;
     unacknowledgedAlerts: number;
     activeVehicles: number;
+    totalVehicles?: number;
+    totalPendingCollections?: number;
+    totalCompletedCollections?: number;
     factoryCount: number;
     totalIndustrialDailyTons: number;
   };

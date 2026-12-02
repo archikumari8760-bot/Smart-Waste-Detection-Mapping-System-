@@ -20,6 +20,7 @@ import {
 } from './server/auth.ts';
 import { analyzeSatelliteImageWithGemini, chatWithNeuronexAssistant } from './server/gemini.ts';
 import { analyzeWithYoloServer, getYoloStatus } from './server/yolo.ts';
+import { broadcastLiveEvent, getLiveStreamStatus, registerSseClient } from './server/liveStream.ts';
 
 dotenv.config();
 initDatabase();
@@ -589,6 +590,14 @@ app.get('/api/overview', (req, res) => {
   const activeVehicles = (
     db.prepare(`SELECT COUNT(*) as cnt FROM Vehicles WHERE status IN ('Collecting', 'En Route')`).get() as { cnt: number }
   ).cnt;
+  const totalVehicles = (db.prepare(`SELECT COUNT(*) as cnt FROM Vehicles`).get() as { cnt: number }).cnt;
+  const totalCleanAreas = detections.filter((d) => d.risk_level === 'Low' || d.status === 'Cleared').length;
+  const totalPendingCollections = (
+    db.prepare(`SELECT COUNT(*) as cnt FROM Garbage_Collections WHERE status IN ('Pending', 'Overdue')`).get() as { cnt: number }
+  ).cnt;
+  const totalCompletedCollections = (
+    db.prepare(`SELECT COUNT(*) as cnt FROM Garbage_Collections WHERE status = 'Collected'`).get() as { cnt: number }
+  ).cnt;
 
   const factoryCount = (db.prepare(`SELECT COUNT(*) as cnt FROM Factories`).get() as { cnt: number }).cnt;
   const totalIndustrialDailyTons = Number(
@@ -607,11 +616,15 @@ app.get('/api/overview', (req, res) => {
       totalAreasMonitored,
       wasteHotspotsDetected: totalHotspots,
       criticalWasteZones: criticalZones,
+      totalCleanAreas,
       recyclableWasteLocations: recyclableLocations,
       totalAreaCoveredSqKm: Number(totalAreaCoveredSqKm.toFixed(1)),
       aiDetectionAccuracy: avgConfidence,
       unacknowledgedAlerts: unackAlertsCount,
       activeVehicles,
+      totalVehicles,
+      totalPendingCollections,
+      totalCompletedCollections,
       factoryCount,
       totalIndustrialDailyTons,
     },
@@ -622,6 +635,249 @@ app.get('/api/overview', (req, res) => {
     stateComparison,
     severityDistribution,
     categoryDistribution,
+  });
+});
+
+// ================= REAL-TIME SSE STREAM & LIVE TELEMETRY =================
+
+app.get('/api/live/stream', (_req, res) => {
+  registerSseClient(res);
+});
+
+app.get('/api/live/status', (_req, res) => {
+  const stream = getLiveStreamStatus();
+  const dataSources = db.prepare(`SELECT * FROM Data_Sources ORDER BY id ASC`).all();
+  const totalVehicles = (db.prepare(`SELECT COUNT(*) as cnt FROM Vehicles`).get() as { cnt: number }).cnt;
+  const gpsConnectedVehicles = (
+    db.prepare(`SELECT COUNT(*) as cnt FROM Vehicles WHERE gps_connected = 1`).get() as { cnt: number }
+  ).cnt;
+  const liveSensors = (db.prepare(`SELECT COUNT(*) as cnt FROM IoT_Sensors WHERE is_demo = 0`).get() as { cnt: number }).cnt;
+  const lastReport = db.prepare(`SELECT created_at FROM Garbage_Reports ORDER BY id DESC LIMIT 1`).get() as
+    | { created_at: string }
+    | undefined;
+
+  res.json({
+    ...stream,
+    totalVehicles,
+    gpsConnectedVehicles,
+    liveSensors,
+    lastReportAt: lastReport?.created_at ?? null,
+    dataSources,
+    message:
+      stream.liveHardwareFeedActive || gpsConnectedVehicles > 0 || liveSensors > 0
+        ? 'Live telemetry active'
+        : 'Live data currently unavailable (awaiting hardware GPS/IoT feed; verified database & demo simulation active).',
+  });
+});
+
+app.get('/api/live/state-stats/:stateId', (req, res) => {
+  const stateId = Number(req.params.stateId);
+  const state = db.prepare(`SELECT * FROM States WHERE id = ?`).get(stateId) as any;
+  if (!state) {
+    res.status(404).json({ error: 'State not found.' });
+    return;
+  }
+
+  const totalDistricts = (db.prepare(`SELECT COUNT(*) as cnt FROM Districts WHERE state_id = ?`).get(stateId) as { cnt: number }).cnt;
+  const totalCities = (db.prepare(`SELECT COUNT(*) as cnt FROM Cities WHERE state_id = ?`).get(stateId) as { cnt: number }).cnt;
+  const detAgg = db
+    .prepare(
+      `SELECT COUNT(*) as total_detections,
+              SUM(CASE WHEN d.risk_level = 'Critical' THEN 1 ELSE 0 END) as critical_hotspots,
+              SUM(CASE WHEN d.risk_level = 'Moderate' THEN 1 ELSE 0 END) as moderate_locations,
+              SUM(CASE WHEN d.risk_level = 'Low' OR d.status = 'Cleared' THEN 1 ELSE 0 END) as clean_areas,
+              ROUND(COALESCE(SUM(COALESCE(d.estimated_tons, d.affected_area_sqm / 950.0)), 0), 1) as estimated_garbage_tons
+       FROM Waste_Detections d
+       JOIN Cities c ON c.id = d.city_id
+       WHERE c.state_id = ?`
+    )
+    .get(stateId) as any;
+
+  const totalVehicles = (
+    db
+      .prepare(`SELECT COUNT(*) as cnt FROM Vehicles v JOIN Cities c ON c.id = v.city_id WHERE c.state_id = ?`)
+      .get(stateId) as { cnt: number }
+  ).cnt;
+
+  const colAgg = db
+    .prepare(
+      `SELECT SUM(CASE WHEN gc.status IN ('Pending', 'Overdue') THEN 1 ELSE 0 END) as pending_collections,
+              SUM(CASE WHEN gc.status = 'Collected' THEN 1 ELSE 0 END) as completed_collections
+       FROM Garbage_Collections gc
+       JOIN Cities c ON c.id = gc.city_id
+       WHERE c.state_id = ?`
+    )
+    .get(stateId) as any;
+
+  res.json({
+    stats: {
+      state_id: state.id,
+      state_name: state.name,
+      total_districts: totalDistricts,
+      total_cities: totalCities,
+      total_detections: detAgg?.total_detections ?? 0,
+      critical_hotspots: detAgg?.critical_hotspots ?? 0,
+      moderate_locations: detAgg?.moderate_locations ?? 0,
+      clean_areas: detAgg?.clean_areas ?? 0,
+      estimated_garbage_tons: detAgg?.estimated_garbage_tons ?? 0,
+      total_vehicles: totalVehicles,
+      pending_collections: colAgg?.pending_collections ?? 0,
+      completed_collections: colAgg?.completed_collections ?? 0,
+    },
+  });
+});
+
+app.get('/api/live/district-stats/:districtId', (req, res) => {
+  const districtId = Number(req.params.districtId);
+  const district = db
+    .prepare(
+      `SELECT d.*, s.name as state_name
+       FROM Districts d
+       JOIN States s ON s.id = d.state_id
+       WHERE d.id = ?`
+    )
+    .get(districtId) as any;
+  if (!district) {
+    res.status(404).json({ error: 'District not found.' });
+    return;
+  }
+
+  const detAgg = db
+    .prepare(
+      `SELECT COUNT(*) as total_hotspots,
+              SUM(CASE WHEN wd.risk_level = 'Critical' THEN 1 ELSE 0 END) as critical_locations,
+              SUM(CASE WHEN wd.risk_level = 'Moderate' THEN 1 ELSE 0 END) as moderate_locations,
+              SUM(CASE WHEN wd.risk_level = 'Low' OR wd.status = 'Cleared' THEN 1 ELSE 0 END) as clean_locations,
+              ROUND(COALESCE(SUM(COALESCE(wd.estimated_tons, wd.affected_area_sqm / 950.0)), 0), 1) as estimated_garbage_tons,
+              MAX(COALESCE(NULLIF(wd.last_updated_at, ''), wd.detected_at)) as last_detection_at
+       FROM Waste_Detections wd
+       JOIN Cities c ON c.id = wd.city_id
+       WHERE c.district_id = ?`
+    )
+    .get(districtId) as any;
+
+  const colAgg = db
+    .prepare(
+      `SELECT SUM(CASE WHEN gc.status IN ('Pending', 'Overdue') THEN 1 ELSE 0 END) as pending_collections,
+              SUM(CASE WHEN gc.status = 'Collected' THEN 1 ELSE 0 END) as completed_collections
+       FROM Garbage_Collections gc
+       JOIN Cities c ON c.id = gc.city_id
+       WHERE c.district_id = ?`
+    )
+    .get(districtId) as any;
+
+  const categoryBreakdown = db
+    .prepare(
+      `SELECT wd.category, COUNT(*) as count
+       FROM Waste_Detections wd
+       JOIN Cities c ON c.id = wd.city_id
+       WHERE c.district_id = ?
+       GROUP BY wd.category
+       ORDER BY count DESC`
+    )
+    .all(districtId);
+
+  res.json({
+    stats: {
+      district_id: district.id,
+      district_name: district.name,
+      state_name: district.state_name,
+      total_hotspots: detAgg?.total_hotspots ?? 0,
+      critical_locations: detAgg?.critical_locations ?? 0,
+      moderate_locations: detAgg?.moderate_locations ?? 0,
+      clean_locations: detAgg?.clean_locations ?? 0,
+      estimated_garbage_tons: detAgg?.estimated_garbage_tons ?? 0,
+      pending_collections: colAgg?.pending_collections ?? 0,
+      completed_collections: colAgg?.completed_collections ?? 0,
+      last_detection_at: detAgg?.last_detection_at ?? null,
+      category_breakdown: categoryBreakdown,
+    },
+  });
+});
+
+app.post(
+  '/api/live/ingest/vehicle-gps',
+  requireRoles('National Administrator', 'State Administrator', 'Municipal Authority'),
+  (req, res) => {
+    const { vehicleNumber, latitude, longitude, speedKmh, status, assignedHotspot } = req.body ?? {};
+    if (!vehicleNumber || latitude == null || longitude == null) {
+      res.status(400).json({ error: 'vehicleNumber, latitude, and longitude are required.' });
+      return;
+    }
+    const vehicle = db
+      .prepare(`SELECT * FROM Vehicles WHERE LOWER(vehicle_number) = LOWER(?)`)
+      .get(String(vehicleNumber).trim()) as any;
+    if (!vehicle) {
+      res.status(404).json({ error: 'Vehicle registration number not found.' });
+      return;
+    }
+
+    const nextStatus = ['Collecting', 'En Route', 'Idle', 'Maintenance'].includes(status) ? status : vehicle.status;
+    db.prepare(
+      `UPDATE Vehicles
+       SET latitude = ?, longitude = ?, status = ?,
+           assigned_hotspot = COALESCE(?, assigned_hotspot),
+           gps_connected = 1,
+           last_gps_at = datetime('now'),
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(Number(latitude), Number(longitude), nextStatus, assignedHotspot || null, vehicle.id);
+
+    db.prepare(
+      `INSERT INTO Vehicle_GPS_Records (vehicle_id, latitude, longitude, speed_kmh, gps_source, is_live)
+       VALUES (?, ?, ?, ?, 'Hardware GPS Gateway', 1)`
+    ).run(vehicle.id, Number(latitude), Number(longitude), Number(speedKmh || 0));
+
+    db.prepare(
+      `UPDATE Data_Sources SET status = 'Live Connected', last_sync_at = datetime('now') WHERE source_type = 'Fleet GPS'`
+    ).run();
+
+    broadcastLiveEvent(
+      {
+        type: 'vehicle:gps',
+        source: 'Hardware GPS Gateway',
+        isSimulated: false,
+        payload: {
+          vehicleId: vehicle.id,
+          vehicleNumber: vehicle.vehicle_number,
+          latitude: Number(latitude),
+          longitude: Number(longitude),
+          status: nextStatus,
+        },
+      },
+      true
+    );
+
+    res.json({ updated: true, vehicleNumber: vehicle.vehicle_number });
+  }
+);
+
+app.post('/api/live/demo-pulse', (_req, res) => {
+  const randomCity = db
+    .prepare(`SELECT id, name, state, latitude, longitude FROM Cities ORDER BY RANDOM() LIMIT 1`)
+    .get() as any;
+
+  broadcastLiveEvent(
+    {
+      type: 'demo:pulse',
+      source: 'Hackathon Demonstration Stream (Simulated)',
+      isSimulated: true,
+      payload: {
+        cityId: randomCity?.id ?? 1,
+        cityName: randomCity?.name ?? 'Patna',
+        stateName: randomCity?.state ?? 'Bihar',
+        latitude: Number(((randomCity?.latitude ?? 25.5941) + (Math.random() - 0.5) * 0.02).toFixed(5)),
+        longitude: Number(((randomCity?.longitude ?? 85.1376) + (Math.random() - 0.5) * 0.02).toFixed(5)),
+        note: 'Simulated demonstration telemetry pulse for hackathon presentation.',
+      },
+    },
+    false
+  );
+
+  res.json({
+    ok: true,
+    isSimulated: true,
+    message: 'Simulated demonstration pulse broadcasted over SSE.',
   });
 });
 
@@ -789,6 +1045,12 @@ app.patch('/api/collections/:id', requireRoles('National Administrator', 'State 
     vehicleNumber ? String(vehicleNumber) : row.vehicle_number,
     id
   );
+  broadcastLiveEvent({
+    type: 'collection:updated',
+    source: 'Municipal Collection Control',
+    isSimulated: false,
+    payload: { id, status: nextStatus, locationName: row.location_name },
+  });
   res.json({ updated: true });
 });
 
@@ -802,55 +1064,231 @@ app.get('/api/garbage-reports', (_req, res) => {
        JOIN Cities c ON c.id = gr.city_id
        LEFT JOIN Wards w ON w.id = gr.ward_id
        ORDER BY gr.id DESC
-       LIMIT 50`
+       LIMIT 100`
     )
     .all();
   res.json({ reports });
 });
 
-app.post('/api/garbage-reports', (req, res) => {
-  const { cityId, wardId, reportType, locationDesc, wasteCategory, severity, reporterName } = req.body ?? {};
+app.post('/api/garbage-reports', upload.single('photo'), (req, res) => {
+  const body = req.body ?? {};
+  const cityId = Number(body.cityId);
+  const wardId = body.wardId ? Number(body.wardId) : null;
+  const reportType = body.reportType === 'Request Collection' ? 'Request Collection' : 'Report Garbage';
+  const locationDesc = String(body.locationDesc || '').trim();
+  const wasteCategory = String(body.wasteCategory || 'Open Garbage Dumps').trim();
+  const severity = ['Critical', 'Moderate', 'Low'].includes(body.severity) ? body.severity : 'Moderate';
+  const reporterName = String(body.reporterName || 'Citizen / Field Reporter').trim();
+  const description = String(body.description || locationDesc).trim();
+
   if (!cityId || !locationDesc || !wasteCategory) {
     res.status(400).json({ error: 'City, location description, and waste category are required.' });
     return;
   }
-  const type = reportType === 'Request Collection' ? 'Request Collection' : 'Report Garbage';
+
+  const city = db
+    .prepare(`SELECT id, name, state, state_id, district_id, municipal_body_name, latitude, longitude FROM Cities WHERE id = ?`)
+    .get(cityId) as any;
+  if (!city) {
+    res.status(404).json({ error: 'Selected city was not found.' });
+    return;
+  }
+
+  const ward = wardId
+    ? (db.prepare(`SELECT id, ward_number, ward_name, latitude, longitude FROM Wards WHERE id = ?`).get(wardId) as any)
+    : null;
+
+  const lat = body.latitude != null && body.latitude !== '' ? Number(body.latitude) : Number(ward?.latitude ?? city.latitude);
+  const lng = body.longitude != null && body.longitude !== '' ? Number(body.longitude) : Number(ward?.longitude ?? city.longitude);
+
+  // Prevent duplicate reports within ~200m and same category in last 24h
+  const duplicate = db
+    .prepare(
+      `SELECT complaint_id, id
+       FROM Garbage_Reports
+       WHERE city_id = ?
+         AND LOWER(waste_category) = LOWER(?)
+         AND status NOT IN ('Resolved', 'Rejected')
+         AND (
+           LOWER(location_desc) = LOWER(?)
+           OR (latitude IS NOT NULL AND ABS(latitude - ?) < 0.002 AND ABS(longitude - ?) < 0.002)
+         )
+         AND datetime(created_at) >= datetime('now', '-24 hours')
+       LIMIT 1`
+    )
+    .get(cityId, wasteCategory, locationDesc, lat, lng) as { complaint_id: string; id: number } | undefined;
+
+  if (duplicate) {
+    res.status(409).json({
+      error: `A similar active complaint (${duplicate.complaint_id || `#${duplicate.id}`}) is already queued near this location.`,
+      duplicateComplaintId: duplicate.complaint_id || `NRX-IND-${duplicate.id}`,
+    });
+    return;
+  }
+
+  let photoUrl: string | null = null;
+  if (req.file) {
+    const ext = req.file.mimetype === 'image/png' ? '.png' : req.file.mimetype === 'image/webp' ? '.webp' : '.jpg';
+    const filename = `report_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const target = path.resolve(uploadDir, filename);
+    if (target.startsWith(path.resolve(uploadDir) + path.sep)) {
+      fs.writeFileSync(target, req.file.buffer);
+      photoUrl = `/uploads/${filename}`;
+    }
+  }
+
+  const complaintId = `NRX-IND-${new Date().getFullYear()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}${Math.floor(10 + Math.random() * 89)}`;
+  const authority = city.municipal_body_name || `${city.name} Municipal Sanitation Dept`;
+
   const info = db
     .prepare(
-      `INSERT INTO Garbage_Reports (city_id, ward_id, report_type, location_desc, waste_category, severity, reporter_name)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO Garbage_Reports (
+         complaint_id, state_id, district_id, city_id, ward_id, report_type, location_desc,
+         latitude, longitude, waste_category, severity, photo_url, description, reporter_name, assigned_authority, status
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Submitted')`
     )
     .run(
-      Number(cityId),
-      wardId ? Number(wardId) : null,
-      type,
-      String(locationDesc).trim(),
-      String(wasteCategory),
-      String(severity || 'Moderate'),
-      String(reporterName || 'Citizen / Field Reporter').trim()
+      complaintId,
+      city.state_id ?? null,
+      city.district_id ?? null,
+      cityId,
+      wardId,
+      reportType,
+      locationDesc,
+      lat,
+      lng,
+      wasteCategory,
+      severity,
+      photoUrl,
+      description,
+      reporterName,
+      authority
     );
 
-  // Also add to Garbage_Collections if Collection Request
-  if (type === 'Request Collection') {
-    const city = db.prepare(`SELECT municipal_body_name FROM Cities WHERE id = ?`).get(Number(cityId)) as
-      | { municipal_body_name: string }
-      | undefined;
+  db.prepare(
+    `INSERT INTO Citizen_Reports (
+       complaint_id, state_id, district_id, city_id, ward_id, latitude, longitude,
+       waste_category, photo_url, description, status
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Submitted')`
+  ).run(
+    complaintId,
+    city.state_id ?? null,
+    city.district_id ?? null,
+    cityId,
+    wardId,
+    lat,
+    lng,
+    wasteCategory,
+    photoUrl,
+    description
+  );
+
+  // Plot report directly onto the India Live Garbage Tracking Map
+  const mappedCategory = [
+    'Plastic Waste',
+    'Construction Waste',
+    'Industrial Waste',
+    'Open Garbage Dumps',
+    'Landfill Areas',
+    'Mixed Waste',
+    'Recyclable Point',
+    'Solid Waste',
+  ].includes(wasteCategory)
+    ? wasteCategory
+    : 'Open Garbage Dumps';
+
+  const detRes = db
+    .prepare(
+      `INSERT INTO Waste_Detections (
+         city_id, ward_id, title, category, risk_level, latitude, longitude,
+         confidence_score, affected_area_sqm, estimated_tons, status, collection_status,
+         cleaning_priority, is_simulated, data_origin, photo_url, notes, detected_at, last_updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 96.0, 1200, 2.4, 'Active', 'Pending', ?, 0, 'Verified Citizen Report', ?, ?, date('now'), datetime('now'))`
+    )
+    .run(
+      cityId,
+      wardId,
+      `${locationDesc} (${complaintId})`,
+      mappedCategory,
+      severity,
+      lat,
+      lng,
+      severity === 'Critical' ? 'Immediate (24h)' : 'Scheduled (48h)',
+      photoUrl,
+      `${description} · Reported by ${reporterName}`
+    );
+
+  const detectionId = Number(detRes.lastInsertRowid);
+  db.prepare(
+    `INSERT INTO Hotspots (detection_id, city_id, severity_index, priority_rank, assigned_authority, remediation_status)
+     VALUES (?, ?, ?, 1, ?, 'Pending Dispatch')`
+  ).run(detectionId, cityId, severity === 'Critical' ? 8.8 : 5.9, authority);
+
+  if (reportType === 'Request Collection') {
     db.prepare(
       `INSERT INTO Garbage_Collections (
          city_id, ward_id, location_name, waste_category, estimated_qty_tons,
          collection_date, scheduled_time, vehicle_number, assigned_team, status, responsible_authority, data_origin
-       ) VALUES (?, ?, ?, ?, 1.5, date('now'), '14:00', 'Pending Assign', 'Rapid Response Queue', 'Pending', ?, 'Citizen Request')`
-    ).run(
-      Number(cityId),
-      wardId ? Number(wardId) : null,
-      String(locationDesc).trim(),
-      String(wasteCategory),
-      city?.municipal_body_name || 'Municipal Sanitation Dept'
-    );
+       ) VALUES (?, ?, ?, ?, 2.4, date('now'), '14:00', 'Pending Assign', 'Rapid Response Queue', 'Pending', ?, 'Citizen Request')`
+    ).run(cityId, wardId, locationDesc, wasteCategory, authority);
   }
 
-  res.status(201).json({ id: Number(info.lastInsertRowid) });
+  broadcastLiveEvent({
+    type: 'report:created',
+    source: 'Citizen Live Garbage Reporting Portal',
+    isSimulated: false,
+    payload: {
+      complaintId,
+      detectionId,
+      cityName: city.name,
+      stateName: city.state,
+      locationDesc,
+      wasteCategory,
+      severity,
+      latitude: lat,
+      longitude: lng,
+    },
+  });
+
+  res.status(201).json({
+    id: Number(info.lastInsertRowid),
+    complaintId,
+    detectionId,
+    photoUrl,
+    assignedAuthority: authority,
+    status: 'Submitted',
+  });
 });
+
+app.patch(
+  '/api/garbage-reports/:id',
+  requireRoles('National Administrator', 'State Administrator', 'Municipal Authority'),
+  (req, res) => {
+    const id = Number(req.params.id);
+    const { status } = req.body ?? {};
+    const valid = ['Submitted', 'Under Verification', 'Assigned', 'Cleaning in Progress', 'Resolved', 'Rejected'];
+    if (!valid.includes(status)) {
+      res.status(400).json({ error: 'Invalid complaint workflow status.' });
+      return;
+    }
+    const existing = db.prepare(`SELECT * FROM Garbage_Reports WHERE id = ?`).get(id) as any;
+    if (!existing) {
+      res.status(404).json({ error: 'Complaint report not found.' });
+      return;
+    }
+    db.prepare(`UPDATE Garbage_Reports SET status = ? WHERE id = ?`).run(status, id);
+    if (existing.complaint_id) {
+      db.prepare(`UPDATE Citizen_Reports SET status = ? WHERE complaint_id = ?`).run(status, existing.complaint_id);
+    }
+    broadcastLiveEvent({
+      type: 'report:updated',
+      source: 'Municipal Complaint Desk',
+      isSimulated: false,
+      payload: { id, complaintId: existing.complaint_id, status },
+    });
+    res.json({ updated: true, status });
+  }
+);
 
 // ================= RADAR & IOT SENSORS =================
 
@@ -907,6 +1345,18 @@ app.post('/api/sensors/ingest', requireRoles('National Administrator', 'State Ad
     String(wasteCategory || 'Mixed Waste'),
     ['Critical', 'Moderate', 'Clean', 'Industrial', 'Vehicle'].includes(severity) ? severity : 'Moderate',
     Number(estimatedQtyTons || 2.0)
+  );
+  db.prepare(
+    `UPDATE Data_Sources SET status = 'Live Connected', last_sync_at = datetime('now') WHERE source_type = 'IoT Telemetry'`
+  ).run();
+  broadcastLiveEvent(
+    {
+      type: 'sensor:reading',
+      source: 'IoT Waste Sensor Network',
+      isSimulated: false,
+      payload: { sensorCode, cityId: Number(cityId), severity, latitude: Number(latitude), longitude: Number(longitude) },
+    },
+    true
   );
   res.status(201).json({ ingested: true });
 });
@@ -1167,6 +1617,18 @@ app.post('/api/vehicles/dispatch', requireRoles('National Administrator', 'State
     vehicle.team_name
   );
 
+  broadcastLiveEvent({
+    type: 'vehicle:gps',
+    source: 'Municipal Dispatch Control',
+    isSimulated: false,
+    payload: {
+      vehicleId: vehicle.id,
+      vehicleNumber: vehicle.vehicle_number,
+      status: 'En Route',
+      targetLocation: String(targetLocation).trim(),
+    },
+  });
+
   res.json({ dispatched: true });
 });
 
@@ -1271,8 +1733,38 @@ app.post('/api/cities', requireRoles('National Administrator', 'State Administra
   res.status(201).json({ city });
 });
 
+app.get('/api/detections/dates', (req, res) => {
+  const { stateId, districtId, cityId } = req.query;
+  const conditions: string[] = [`d.detected_at IS NOT NULL`, `d.detected_at != ''`];
+  const params: any[] = [];
+  if (stateId && stateId !== 'all') {
+    conditions.push('c.state_id = ?');
+    params.push(Number(stateId));
+  }
+  if (districtId && districtId !== 'all') {
+    conditions.push('c.district_id = ?');
+    params.push(Number(districtId));
+  }
+  if (cityId && cityId !== 'all') {
+    conditions.push('d.city_id = ?');
+    params.push(Number(cityId));
+  }
+  const where = `WHERE ${conditions.join(' AND ')}`;
+  const dates = db
+    .prepare(
+      `SELECT d.detected_at as date, COUNT(*) as count
+       FROM Waste_Detections d
+       JOIN Cities c ON c.id = d.city_id
+       ${where}
+       GROUP BY d.detected_at
+       ORDER BY d.detected_at DESC`
+    )
+    .all(...params);
+  res.json({ dates });
+});
+
 app.get('/api/detections', (req, res) => {
-  const { stateId, districtId, cityId, wardId, category, risk, search } = req.query;
+  const { stateId, districtId, cityId, wardId, category, risk, collectionStatus, date, search } = req.query;
   const conditions: string[] = [];
   const params: any[] = [];
 
@@ -1297,22 +1789,54 @@ app.get('/api/detections', (req, res) => {
     params.push(String(category));
   }
   if (risk && risk !== 'all') {
-    conditions.push('d.risk_level = ?');
-    params.push(String(risk));
+    if (risk === 'Low') {
+      conditions.push(`(d.risk_level IN ('Low', 'Recyclable') OR d.status = 'Cleared')`);
+    } else if (risk === 'Landfill') {
+      conditions.push(`(d.risk_level = 'Landfill' OR d.category = 'Industrial Waste')`);
+    } else {
+      conditions.push('d.risk_level = ?');
+      params.push(String(risk));
+    }
+  }
+  if (collectionStatus && collectionStatus !== 'all') {
+    conditions.push('COALESCE(d.collection_status, \'Pending\') = ?');
+    params.push(String(collectionStatus));
+  }
+  if (date && date !== 'all' && String(date).trim()) {
+    conditions.push('d.detected_at = ?');
+    params.push(String(date).trim());
   }
   if (search && String(search).trim()) {
-    conditions.push('(LOWER(d.title) LIKE ? OR LOWER(c.name) LIKE ? OR LOWER(c.state) LIKE ? OR LOWER(d.category) LIKE ?)');
-    const q = `%${String(search).trim().toLowerCase()}%`;
-    params.push(q, q, q, q);
+    const rawQ = String(search).trim();
+    const coordMatch = rawQ.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+    if (coordMatch) {
+      const targetLat = Number(coordMatch[1]);
+      const targetLng = Number(coordMatch[2]);
+      conditions.push('(ABS(d.latitude - ?) <= 0.35 AND ABS(d.longitude - ?) <= 0.35)');
+      params.push(targetLat, targetLng);
+    } else {
+      conditions.push(
+        '(LOWER(d.title) LIKE ? OR LOWER(c.name) LIKE ? OR LOWER(c.state) LIKE ? OR LOWER(d.category) LIKE ? OR LOWER(COALESCE(dist.name, \'\')) LIKE ? OR LOWER(COALESCE(w.ward_number, \'\')) LIKE ? OR LOWER(COALESCE(c.municipal_body_name, \'\')) LIKE ?)'
+      );
+      const q = `%${rawQ.toLowerCase()}%`;
+      params.push(q, q, q, q, q, q, q);
+    }
   }
 
   const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   const detections = db
     .prepare(
       `SELECT d.*, c.name as city_name, c.state as city_state, c.state_id, c.district_id,
+              c.municipal_body_name, c.official_helpline, c.official_portal,
+              dist.name as district_name,
+              w.ward_number, w.ward_name, w.sanitation_inspector_name, w.office_address,
+              si.image_url as satellite_image_url,
               h.id as hotspot_id, h.severity_index, h.priority_rank, h.assigned_authority, h.remediation_status
        FROM Waste_Detections d
        JOIN Cities c ON c.id = d.city_id
+       LEFT JOIN Districts dist ON dist.id = c.district_id
+       LEFT JOIN Wards w ON w.id = d.ward_id
+       LEFT JOIN Satellite_Images si ON si.id = d.satellite_image_id
        LEFT JOIN Hotspots h ON h.detection_id = d.id
        ${whereClause}
        ORDER BY COALESCE(h.severity_index, 0) DESC, d.id DESC`
@@ -1357,12 +1881,14 @@ app.post(
       satId = Number(satRes.lastInsertRowid);
     }
 
+    const estTons = Number(Math.max(1.2, Number(affectedAreaSqm || 2500) / 950).toFixed(1));
     const detRes = db
       .prepare(
         `INSERT INTO Waste_Detections (
            city_id, ward_id, satellite_image_id, title, category, risk_level,
-           latitude, longitude, confidence_score, affected_area_sqm, status, is_simulated, data_origin, notes, detected_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', ?, ?, ?, date('now'))`
+           latitude, longitude, confidence_score, affected_area_sqm, estimated_tons,
+           status, collection_status, cleaning_priority, is_simulated, data_origin, notes, detected_at, last_updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', 'Pending', ?, ?, ?, ?, date('now'), datetime('now'))`
       )
       .run(
         Number(cityId),
@@ -1375,6 +1901,8 @@ app.post(
         Number(longitude),
         Number(confidenceScore || 90),
         Number(affectedAreaSqm || 2500),
+        estTons,
+        riskLevel === 'Critical' ? 'Immediate (24h)' : riskLevel === 'Landfill' ? 'High (Containment)' : 'Scheduled (48h)',
         isSimulated ? 1 : 0,
         isSimulated ? 'Demo Simulation' : 'Gemini Vision AI',
         String(notes || '')
@@ -1410,6 +1938,13 @@ app.post(
       );
     }
 
+    broadcastLiveEvent({
+      type: 'detection:created',
+      source: isSimulated ? 'Demo Simulation' : 'AI Detection Pipeline',
+      isSimulated: Boolean(isSimulated),
+      payload: { id: detectionId, title: String(title).trim(), category, riskLevel, latitude: Number(latitude), longitude: Number(longitude) },
+    });
+
     res.status(201).json({ id: detectionId, hotspotId });
   }
 );
@@ -1429,8 +1964,17 @@ app.patch('/api/hotspots/:id', requireRoles('National Administrator', 'State Adm
     );
   }
   if (status && ['Active', 'In Remediation', 'Cleared'].includes(status)) {
-    db.prepare(`UPDATE Waste_Detections SET status = ? WHERE id = ?`).run(status, hotspot.detection_id);
+    const colStat = status === 'Cleared' ? 'Completed' : status === 'In Remediation' ? 'Collecting' : 'Pending';
+    db.prepare(
+      `UPDATE Waste_Detections SET status = ?, collection_status = ?, last_updated_at = datetime('now') WHERE id = ?`
+    ).run(status, colStat, hotspot.detection_id);
   }
+  broadcastLiveEvent({
+    type: 'detection:updated',
+    source: 'Municipal Remediation Update',
+    isSimulated: false,
+    payload: { hotspotId: id, detectionId: hotspot.detection_id, status },
+  });
   res.json({ updated: true });
 });
 
