@@ -1,0 +1,8 @@
+{
+  "name": "Neuronex — Satellite Waste Detection & Mapping",
+  "description": "AI-powered satellite-based smart waste detection, geospatial mapping, hotspot prediction, and urban environmental intelligence platform by Team Neuronex.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
